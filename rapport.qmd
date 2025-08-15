@@ -2,8 +2,8 @@
 title: "Rapport de laboratoire 6"
 subtitle: "MTH8408"
 author:
-  - name: Votre nom
-    email: votre.adresse@polymtl.ca
+  - name: Oihan
+    email: oihan.cordelier@polymtl.ca
     affiliation:
       - name: Polytechnique Montréal
 format:
@@ -12,9 +12,7 @@ format:
     documentclass: article
     include-in-header:
       - text: |
-            \usepackage{eulervm}
             \usepackage{xspace}
-            \usepackage[francais]{babel}
     geometry:
       - margin=1in
     papersize: letter
@@ -28,6 +26,36 @@ engine: julia
 VERSION == v"1.11.5" || error("please use julia version 1.11.5")
 using Pkg
 Pkg.activate("labo11_env")
+
+Pkg.add("NLPModels")
+Pkg.add("ADNLPModels")
+
+Pkg.add("SolverCore")
+Pkg.add("SolverTools")
+Pkg.add("SolverBenchmark")
+
+Pkg.add("OptimizationProblems")
+Pkg.add("NLPModelsIpopt")
+
+Pkg.add("Plots")
+Pkg.add("JLD2")
+
+Pkg.add("QPSReader")
+Pkg.add("Krylov")
+
+using NLPModels, ADNLPModels
+
+using SolverTools, SolverCore, SolverBenchmark
+using Printf
+using LinearAlgebra
+using OptimizationProblems, OptimizationProblems.ADNLPProblems
+using NLPModelsIpopt
+using JLD2
+using Plots
+
+using Krylov, Random
+using QPSReader, Logging, SparseArrays
+
 ```
 
 # Question 1
@@ -36,7 +64,171 @@ Implémenter la condition d'Armijo modifiée et la méthode du gradient projeté
 Votre implémentation doit accepter des contraintes définies par un ensemble "simple" $C$.
 
 ```{julia}
-# votre code ici
+
+# define a projection function
+abstract type AbstractSimpleSet end;
+projection!(x, C::AbstractSimpleSet) = error("projection into a set of type $(typeof(C)) is not implemented")
+
+# define a simple bounds structure to store bounds constraints
+mutable struct SimpleBounds{V} <: AbstractSimpleSet where V <: AbstractVector     # Défini un type concret (structure)
+  ℓ::V  # vector of lower bounds
+  u::V  # vector of upper bounds
+  
+  """
+    `SimpleBounds(ℓ::V, u::V) where V`
+
+    Create SimpleBounds struct from given lower `ℓ` and upper `u` bounds.
+  """
+  function SimpleBounds(ℓ::V, u::V) where V
+    length(ℓ) == length(u) || error("lower and upper bounds must have same size") # vérifier que les vecteurs sont de dimension identique
+    new{V}(ℓ, u)
+  end
+end
+
+"""
+  `projection!(x::V, C::SimpleBounds{V}) where V <: AbstractVector`
+
+  Return projected vector `x` within box constrained bounds.
+"""
+function projection!(x::V, C::SimpleBounds{V}) where V <: AbstractVector
+  ℓ = C.ℓ
+  u = C.u
+  x .= min.(max.(x, ℓ), u)
+  x
+end
+
+
+"""
+  `SimpleBounds(model::AbstractNLPModel{T, V}) where {T, V}`
+
+  Create SimpleBounds struct from given NLP model `model`. NLP model must have bounds.
+"""
+function SimpleBounds(model::AbstractNLPModel{T, V}) where {T, V}
+  ℓ = model.meta.lvar
+  u = model.meta.uvar
+  SimpleBounds{V}(ℓ, u)
+end
+
+"""
+  `armijo(C::AbstractSimpleSet, nlp::AbstractNLPModel, x::V, f, ∇f::V) where V`
+
+  Compute the exact line search given simple bounds. 
+"""
+function armijo(C::AbstractSimpleSet, nlp::AbstractNLPModel, x::V, f, ∇f::V) where V
+  t = one(eltype(V))
+  α = 1.0e-4
+
+  xt = x .- t .* ∇f
+  projection!(xt, C)
+
+  ft = obj(nlp, xt)
+
+  while ft > f - α*norm(x .- xt)^2/t
+    t *= 0.5
+    xt .= x .- t .* ∇f
+    projection!(xt, C)
+    ft = obj(nlp, xt)
+  end
+
+  return t, xt
+end
+
+
+"""
+  `projected_gradient(model::AbstractNLPModel{T,V}; callback = (args...) -> nothing, ϵa::T = eps(T)^(1/2), ϵr::T = eps(T)^(1/2), verbose::Integer = 0, print_freq::Integer = 1, x_tol::T = eps(T)^(1/2)) where {T, V}`
+
+  Minimize a given NLP model with respect to its bounds. 
+
+  # Arguments
+  - `model::AbstractNLPModel{T,V}`: NLP model to be minimize
+  - `callback = (args...) -> nothing`: callback function (optional)
+  - `ϵa::T = eps(T)^(1/2)`: absolute tolerance
+  - `ϵr::T = eps(T)^(1/2)`: relative tolerance
+  - `verbose::Integer = 0`: boolean to control console printing
+  - `print_freq::Integer = 1`: print frequency
+  - `x_tol::T = eps(T)^(1/2)`: norm tolerance between two iterates
+"""
+function projected_gradient(model::AbstractNLPModel{T,V}; callback = (args...) -> nothing, ϵa::T = eps(T)^(1/2), ϵr::T = eps(T)^(1/2), verbose::Integer = 0, print_freq::Integer = 1, x_tol::T = eps(T)^(1/2)) where {T, V}
+  
+  x = copy(model.meta.x0)
+  
+  C = SimpleBounds(model.meta.lvar, model.meta.uvar)
+  
+  # x = projection!(x, C)
+  projection!(x, C)
+  
+  f = obj(model, x)
+  ∇f = grad(model, x)
+  ∇f_norm = norm(∇f)
+
+  tolerance = ϵa + ∇f_norm * ϵr
+
+  iter = 0
+  itmax = 100*model.meta.nvar
+  done = false
+  status = :unknown
+  stats = GenericExecutionStats(model)
+
+  while !done
+    iter += 1
+    
+    t, xt = armijo(C, model, x, f, ∇f)
+    Δx = norm(x .- xt)
+    x .= xt
+    f = obj(model, x)
+    ∇f .= grad(model, x)
+    ∇f_norm = norm(∇f)
+
+    if ∇f_norm <= tolerance
+      done = true
+      status = :first_order
+    elseif Δx < x_tol
+      done = true
+      status = :stalled
+    elseif iter >= itmax
+      done = true
+      status = :max_iter
+    end
+
+    set_status!(stats, status)
+    set_iter!(stats, iter)
+    set_objective!(stats, f)
+    set_dual_residual!(stats, ∇f_norm)
+    
+    if verbose > 0 && (iter == 1 || iter % print_freq == 0 || done)
+      @printf("| k= %3d | f= %.3e | ||∇f||= %10.3e | t= %.3e | ||Δx||= %.3e |\n", iter, f, ∇f_norm, t, Δx)
+    end
+  end
+
+  set_solution!(stats, x)
+
+  lower_violation = max.(0.0, model.meta.lvar .- x)
+  upper_violation = max.(0.0, x .- model.meta.uvar)
+  bounds_violation = vcat(lower_violation, upper_violation)
+  set_primal_residual!(stats, norm(bounds_violation))
+
+  stats # la version finale doit renvoyer un objet de type GenericExecutionStats
+end
+
+
+# ------- test on a single problem for debugging purposes -------
+meta = OptimizationProblems.meta
+problem_list = meta[(meta.ncon.==0).&meta.has_bounds.&(meta.nvar.<100), :name]
+println("Problem list= ", problem_list)
+
+problems = (OptimizationProblems.ADNLPProblems.eval(Meta.parse(problem))() for problem ∈ problem_list)
+
+counter = 0
+prob_id = 6
+
+for model in problems
+  counter += 1
+  if counter == prob_id
+    stats = projected_gradient(model, verbose=1, print_freq=10)
+    println(stats)
+  end
+end
+
 ```
 
 # Question 2
@@ -44,15 +236,175 @@ Votre implémentation doit accepter des contraintes définies par un ensemble "s
 Tester votre implémentation et comparer la solution finale à celle de IPOPT sur 3 problèmes tirés de `OptimizationProblems`.
 
 ```{julia}
-# votre code ici
+# testing the projected gradient implementation and comparing performance against IPOPT on 3 functions
+
+meta = OptimizationProblems.meta
+problem_list = meta[(meta.ncon.==0).&meta.has_bounds.&(meta.nvar.<=100), :name]
+println("Possible problems= ", problem_list)
+
+# Only choose 3 problems
+problem_list = ["hs110", "hs2", "hs229"]
+
+problems = (OptimizationProblems.ADNLPProblems.eval(Meta.parse(problem))() for problem ∈ problem_list)
+
+println("Nb of problems= ", length(problem_list))
+
+solvers = Dict(
+    :ipopt => nlp -> ipopt(nlp, print_level=0),
+    :proj_grad => nlp -> projected_gradient(nlp, verbose=0),
+)
+
+stats = bmark_solvers(solvers, problems)
+
+# plot performance profile -> some instances where not properly solved by projected_gradient but appear to be marked as solved
+plt_iter = performance_profile(stats, df -> df.iter, tol = 1e-4, xlabel="Iterations ratio")
+
 ```
+
+Le profile de performance illustre que toutes les méthodes finissent par résoudre les 3 problèmes, malgré le fait que `projected_gradient` obtient de moins bonnes valeurs objectives pour 2 des 3 problèmes. Cela pourrait dépendre de la tolérance utilisée pour construire le profile. `IPOPT` reste plus efficace en termes de nombre d'itération.
 
 # Questions 3
 
 Implémenter une structure et la fonction de projection pour une boule euclidienne.
 
 ```{julia}
-# votre code ici
+
+abstract type AbstractTrustRegion end;
+
+mutable struct TrustRegionSet{V} <: AbstractTrustRegion where V <: AbstractVector     # Défini un type concret (structure)
+  a::V  # trust region center
+  r::Float64  # trust region radius
+
+  """
+    `TrustRegionSet(a::V, r::Float64) where V`
+
+    Create SimpleBounds struct from given trust region center `a` and radius `r`.
+  """
+  function TrustRegionSet(a::V, r::Float64) where V
+    new{V}(a, r)
+  end
+
+end
+
+"""
+  `projection!(x::V, trust_region::TrustRegionSet{V}) where V <: AbstractVector`
+
+  Return projected vector `x` within trust region radiuss.
+"""
+function projection!(x::V, trust_region::TrustRegionSet{V}) where V <: AbstractVector
+    
+    a = trust_region.a
+    r = trust_region.r
+
+    v =  x .- a
+    v_norm = norm(v)
+
+    if v_norm > r
+        x .= a .+ r .* v ./v_norm
+    end
+    
+    x
+end
+
+"""
+  `armijo(tr::AbstractTrustRegion, nlp::AbstractNLPModel, x::V, f, ∇f::V) where V`
+
+  Compute the exact line search given a trust region. 
+"""
+function armijo(tr::AbstractTrustRegion, nlp::AbstractNLPModel, x::V, f, ∇f::V) where V
+  t = one(eltype(V))
+  α = 1.0e-4
+
+  x0 = copy(x)
+  xt = x .- t .* ∇f
+
+  projection!(xt, tr)
+
+  ft = obj(nlp, xt)
+
+  while ft > f - α*norm(x .- xt)^2/t
+    t *= 0.5
+    xt .= x .- t .* ∇f
+    projection!(xt, tr)
+    ft = obj(nlp, xt)
+  end
+
+  return t, xt
+end
+
+
+"""
+  `trust_region_descent(model::AbstractNLPModel{T,V}; radius::Float64 = Inf, callback = (args...) -> nothing, ϵa::T = eps(T)^(1/2), ϵr::T = eps(T)^(1/2), itmax::Integer = 10*model.meta.nvar, verbose::Integer = 0, print_freq::Integer = 1, x_tol::T = eps(T)^(1/2))`
+
+  Minimize a given NLP model with respect to its trust region. Radius must be defined. The center of the trust region is assumed to be the NLP model starting point `model.meta.x0`. 
+
+  # Arguments
+  - `model::AbstractNLPModel{T,V}`: NLP model to be minimize
+  - `radius`::Float64 = Inf`: trust region radius
+  - `callback = (args...) -> nothing`: callback function (optional)
+  - `ϵa::T = eps(T)^(1/2)`: absolute tolerance
+  - `ϵr::T = eps(T)^(1/2)`: relative tolerance
+  - `itmax::Integer = 10*model.meta.nvar`: maximum number of iterations
+  - `verbose::Integer = 0`: boolean to control console printing
+  - `print_freq::Integer = 1`: print frequency
+  - `x_tol::T = eps(T)^(1/2)`: norm tolerance between two iterates xₖ
+"""
+function trust_region_descent(model::AbstractNLPModel{T,V}; radius::Float64 = Inf, callback = (args...) -> nothing, ϵa::T = eps(T)^(1/2), ϵr::T = eps(T)^(1/2), itmax::Integer = 10*model.meta.nvar, verbose::Integer = 0, print_freq::Integer = 1, x_tol::T = eps(T)^(1/2)) where {T, V}
+  
+  x0 = copy(model.meta.x0)
+  x = copy(model.meta.x0)
+  x_last = similar(x)
+  tr = TrustRegionSet(model.meta.x0, radius)
+  
+  projection!(x, tr)
+  
+  f = obj(model, x)
+  ∇f = grad(model, x)
+  ∇f_norm = norm(∇f)
+
+  tolerance = ϵa + ∇f_norm * ϵr
+
+  iter = 0
+  done = false
+  status = :unknown
+  stats = GenericExecutionStats(model)
+
+  while !done
+    iter += 1
+    
+    t, xt = armijo(tr, model, x, f, ∇f)
+    Δx = norm(x .- xt)
+    x .= xt
+    f = obj(model, x)
+    ∇f .= grad(model, x)
+    ∇f_norm = norm(∇f)
+
+    if ∇f_norm <= tolerance
+      done = true
+      status = :first_order
+    elseif Δx < x_tol
+      done = true
+      status = :stalled
+    elseif iter >= itmax
+      done = true
+      status = :max_iter
+    end
+
+    set_status!(stats, status)
+    set_iter!(stats, iter)
+    set_objective!(stats, f)
+    set_dual_residual!(stats, ∇f_norm)
+    
+    if verbose > 0 && (iter == 1 || iter % print_freq == 0 || done)
+      @printf("| k= %3d | f= %.3e | ||∇f||= %10.3e | t= %.3e | ||Δx||= %3.e |\n", iter, f, ∇f_norm, t, Δx)
+    end
+  end
+
+  set_solution!(stats, x)
+
+  stats # return GenericExecutionStats struct
+end
+
 ```
 
 # Question 4
@@ -62,6 +414,116 @@ Votre solution pourrait-elle être utilisée pour calculer un pas dans une méth
 Expliquer.
 
 ```{julia}
-# votre code ici
+# Compare the trust_region_descent method against CG on a random quadratic problem.
+Random.seed!(0)
+n = 10
+
+g = rand(n)
+A = rand(n, n)
+H = 0.5 * (A + A')  # H is symmetric positive semi-definite
+
+# force one eigenvalue to be negative -> H will be indefinite
+eigvals, Q = eigen(H)
+eigvals[1] = -abs(eigvals[1]) - 1.0
+H = Q * Diagonal(eigvals) * Q'
+
+println("min eigenvalue= ", eigmin(H))
+println("max eigenvalue= ", eigmax(H))
+
+# create quadratic objective function
+f(x) = dot(g, x) + 0.5 .* dot(x, H*x)
+x0 = zeros(n)
+
+nlp = ADNLPModel(f, x0)
+
+stats = trust_region_descent(nlp, radius=5.0, verbose=1, print_freq=10)
+println(stats)
+
+x_cg, stats_cg = Krylov.cg(H, -g, nlp.meta.x0, radius=5.0)
+println("CG obj value= ", obj(nlp, x_cg))
+
+# compare the norm of the solution between trust_region_descent and CG
+println("||x_solution - x_cg||= ", norm(stats.solution .- x_cg))
+
+# verify the solutions are within the trust region radius
+println("||x_solution - x₀||= ", norm(stats.solution .- nlp.meta.x0))
+println("||x_cg - x₀||= ", norm(x_cg .- nlp.meta.x0))
 ```
 
+Surprenamment, `trust_region_descent` a obtenu un meilleur minimum que `Krylov.cg`, cependant, des tests supplémentaires ont démontré qu'il s'agit plus d'une exception plutôt que de la norme.
+
+```{julia}
+# compare trust_region_descent and CG on another quadratic problem
+
+function get_gH(name, reg=0)
+  mm_path = fetch_mm()  # chemin vers les problèmes sur votre disque
+  qpdata = with_logger(Logging.NullLogger()) do
+    readqps(joinpath(mm_path, name))
+  end
+  n = qpdata.nvar
+  g = qpdata.c
+  H = Symmetric(sparse(qpdata.qrows, qpdata.qcols, qpdata.qvals, n, n) + reg * I, :L)
+
+  # Verify the gradient vector is nonzero. If it is, replace it with vector of ones
+  if norm(g) == 0
+    dim = length(g)
+    g = ones(dim)
+    println("Gradient vector was corrected.")
+  end
+
+  try
+      cholesky(H)
+  catch e
+      @warn "H is not positive definite. Please add regularization term.", name
+  end
+
+  return g, H
+end
+
+# Selected problem for dim ~10
+g15, H15 = get_gH("HS118.SIF")
+
+n = 15
+g = g15
+H = Matrix(H15)
+
+# typeof(H)
+
+f(x) = dot(g, x) + 0.5 .* dot(x, H * x)
+x0 = ones(n)
+
+nlp = ADNLPModel(f, x0)
+
+tr_radius = 5.0
+
+stats = trust_region_descent(nlp, radius=tr_radius, verbose=1, print_freq = 5)
+x, stats_cg = Krylov.cg(H, -g, x0, radius=tr_radius, verbose=1)
+
+# compare the norm of argmin found by both solver
+println("Norm between TR and CG argmin= ", norm(x - stats.solution))
+
+# compare the objective value
+println("TR f_min= ", obj(nlp, stats.solution))
+println("CG f_min= ", obj(nlp, x))
+
+# verify the solution is within the trust region radius
+println("TR: ||x₀ - xₖ||= ", norm(nlp.meta.x0 .- stats.solution))
+println("CG: ||x₀ - xₖ||= ", norm(nlp.meta.x0 .- x))
+
+```
+
+**Explications : **
+
+Avec le problème HS118 (n = 15 variables)
+Sur le problème quadratique HS118, la solution implémentée trouve le même minimum que la méthode CG. Le minimum à une valeur de -$9.34$ et se trouve sur la frontière du rayon de la boule. La norme entre les 2 solutions trouvées est de $1.5 \times 10^{-4}$. La solution implémentée requiert plus d'itérations que la méthode CG, cela est attendu pour les raisons expliquées ci-dessous.
+
+
+La méthode implémentée utilise comme direction de descente la plus forte pente. Elle n'utilise aucune information du second ordre ce qui veut dire que l'implémentation peut se bloquer sur des points stationnaires qui ne sont pas des minimums locaux, comme des points de selle. De plus, procéder par plus forte pente requiert en général plus d'itération pour converger qu'en utilisant la descente de Newton. Aussi, l'implémentation utilise une recherche linéaire pour résoudre le sous-problème d'optimisation (ce choix a été fait pour rester fidèle à la méthode du gradient projeté implémenté à la question 1 de ce rapport). Or puisqu'il s'agit d'un sous problème de minimisation d'une fonction quadratique, il serait tout à fait possible d'utiliser une recherche linéaire exacte (possible avec les modèles quadratiques). De plus, si la solution se trouve à la frontière de la région de confiance, l'implémentation ne permet pas de vérifier les conditions de KKT. Elle s'arrête si la différence entre la norme des itérés $x_k$ baisse sous un certain seuil. 
+
+
+- Direction de descente : plus forte pente au lieu d'utiliser la direction de Newton
+- Aucune information du 2e ordre : possibilité de se coincer à un point stationnaire autre qu'un minimum local
+- Recherche linéaire d'Armijo, pour des modèles quadratiques, il est préférable d'utiliser une recherche linéaire quadratique exacte (comme utilisé par la méthode du gradient conjugué)
+- Conditions de KKT : ne les vérifie pas. Il faut vérifier la norme entre les itérés $x_k$.
+
+Pour ces raisons, l'utilisation d'une telle méthode n'est pas recommandée. 
